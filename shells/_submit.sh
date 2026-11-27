@@ -1,184 +1,164 @@
-#!/bin/bash
-# Universal SLURM job submission wrapper
-# Usage: ./shells/_submit.sh <script.sh> [script_args...] [-- sbatch_overrides...]
-#
-# Arguments before "--" are passed to the script itself.
-# Arguments after "--" are sbatch overrides (e.g. --time=24:00:00).
-#
-# Convention: scripts ending with _cpu.sh are submitted as CPU jobs.
-# All other scripts are submitted as GPU jobs.
+#!/usr/bin/env bash
+# Submit a Bash GPU workload with an ignored, machine-specific configuration.
+# GPU pinning is validated and applied inside the allocated batch job.
+# Usage: ./shells/_submit.sh <script.sh> [script_args...] [-- sbatch_options...]
 
-set -e
+set -euo pipefail
 
-SCRIPT_PATH="${1:?Usage: $0 <script.sh> [script_args...] [-- sbatch_overrides...]}"
+SCRIPT_PATH="${1:?Usage: $0 <script.sh> [script_args...] [-- sbatch_options...]}"
 shift
+SCRIPT_PATH="$(realpath -e -- "$SCRIPT_PATH")"
+if [[ ! -f "$SCRIPT_PATH" ]]; then
+    echo "ERROR: Workload script is not a file: $SCRIPT_PATH" >&2
+    exit 1
+fi
+
+SHELLS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(realpath -e -- "${REPO_ROOT:-$SHELLS_DIR/..}")"
+export REPO_ROOT
+CONFIG_PATH="${MACHINE_CONFIG:-$SHELLS_DIR/_machine_config.sh}"
+if [[ ! -f "$CONFIG_PATH" ]]; then
+    echo "ERROR: Machine config not found: $CONFIG_PATH" >&2
+    echo "Copy $SHELLS_DIR/_machine_config.sh.template to _machine_config.sh and fill in this machine's settings." >&2
+    exit 1
+fi
+MACHINE_CONFIG="$(realpath -e -- "$CONFIG_PATH")"
+export MACHINE_CONFIG
+# shellcheck source=/dev/null
+source "$MACHINE_CONFIG"
+
+for variable in REPO_ROOT HF_HOME UV_CACHE_DIR NUM_GPUS; do
+    if [[ -z "${!variable:-}" ]]; then
+        echo "ERROR: $variable must be set in $MACHINE_CONFIG or the environment." >&2
+        exit 1
+    fi
+done
+for variable in NUM_GPUS SLURM_CPUS_GPU; do
+    if [[ "$variable" == SLURM_CPUS_GPU && -z "${!variable:-}" ]]; then
+        continue
+    fi
+    if [[ ! "${!variable}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: $variable must be a positive integer." >&2
+        exit 1
+    fi
+done
+REPO_ROOT="$(realpath -e -- "$REPO_ROOT")"
+if [[ ! -d "$REPO_ROOT" ]]; then
+    echo "ERROR: Repository directory does not exist: $REPO_ROOT" >&2
+    exit 1
+fi
+export REPO_ROOT
+
+if [[ -n "${CUDA_ENV_SCRIPT:-}" ]]; then
+    if [[ ! -f "$CUDA_ENV_SCRIPT" ]]; then
+        echo "ERROR: CUDA environment script does not exist: $CUDA_ENV_SCRIPT" >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    source "$CUDA_ENV_SCRIPT"
+fi
+export PATH="$PATH:$HOME/.local/bin"
 
 SCRIPT_ARGS=()
 SBATCH_EXTRA_ARGS=()
 FOUND_SEPARATOR=false
-for arg in "$@"; do
-    if [ "$arg" = "--" ]; then
+for argument in "$@"; do
+    if [[ "$FOUND_SEPARATOR" == false && "$argument" == -- ]]; then
         FOUND_SEPARATOR=true
-        continue
-    fi
-    if [ "$FOUND_SEPARATOR" = true ]; then
-        SBATCH_EXTRA_ARGS+=("$arg")
+    elif [[ "$FOUND_SEPARATOR" == true ]]; then
+        SBATCH_EXTRA_ARGS+=("$argument")
     else
-        SCRIPT_ARGS+=("$arg")
+        SCRIPT_ARGS+=("$argument")
     fi
 done
 
-if [ ! -f "$SCRIPT_PATH" ]; then
-    echo "ERROR: Script not found: $SCRIPT_PATH"
+SCRIPT_NAME="$(basename -- "$SCRIPT_PATH" .sh)"
+LOG_DIR="$REPO_ROOT/logs/$SCRIPT_NAME"
+mkdir -p -- "$LOG_DIR"
+LOG_PATTERN="%j"
+for argument in "${SBATCH_EXTRA_ARGS[@]}"; do
+    case "$argument" in
+        --array|--array=*|-a|-a?*) LOG_PATTERN="%A_%a" ;;
+    esac
+done
+
+GRES="gpu:${SLURM_GPU_TYPE:+$SLURM_GPU_TYPE:}$NUM_GPUS"
+if [[ -n "${SLURM_GPU_MEM:-}" ]]; then
+    GRES+=",gpumem:$SLURM_GPU_MEM"
+fi
+
+SBATCH_CMD=(sbatch
+    "--job-name=loop-sglang_$SCRIPT_NAME"
+    "--output=$LOG_DIR/$LOG_PATTERN.out"
+    "--error=$LOG_DIR/$LOG_PATTERN.err"
+    "--chdir=$REPO_ROOT"
+    --export=ALL
+    --nodes=1 --ntasks=1
+    "--gres=$GRES"
+    "--time=${SLURM_TIME:-08:00:00}"
+)
+[[ -z "${SLURM_CPUS_GPU:-}" ]] || SBATCH_CMD+=("--cpus-per-task=$SLURM_CPUS_GPU")
+[[ -z "${SLURM_PARTITION_GPU:-}" ]] || SBATCH_CMD+=("--partition=$SLURM_PARTITION_GPU")
+[[ -z "${SLURM_QOS_GPU:-}" ]] || SBATCH_CMD+=("--qos=$SLURM_QOS_GPU")
+[[ -z "${SLURM_ACCOUNT:-}" ]] || SBATCH_CMD+=("--account=$SLURM_ACCOUNT")
+[[ -z "${SLURM_MEM_GPU:-}" ]] || SBATCH_CMD+=("--mem=$SLURM_MEM_GPU")
+[[ -z "${SLURM_MAIL_USER:-}" ]] || SBATCH_CMD+=(--mail-type=FAIL,END "--mail-user=$SLURM_MAIL_USER")
+
+SBATCH_CMD+=("${SBATCH_EXTRA_ARGS[@]}")
+printf 'Workload: %s\n' "$SCRIPT_PATH"
+printf 'Submitting:'
+printf ' %q' "${SBATCH_CMD[@]}"
+printf '\n'
+
+# Preserve the workload's leading comments, including active #SBATCH directives.
+# SLURM spools the generated bootstrap, which executes the original workload by absolute path.
+{
+    printf '#!/usr/bin/env bash\n'
+    HEADER_PATTERN='^[[:space:]]*(#.*)?$'
+    while IFS= read -r HEADER_LINE || [[ -n "$HEADER_LINE" ]]; do
+        [[ "$HEADER_LINE" =~ $HEADER_PATTERN ]] || break
+        printf '%s\n' "$HEADER_LINE"
+    done < "$SCRIPT_PATH"
+
+    cat <<'BATCH'
+set -euo pipefail
+
+if [[ -z "${SLURM_JOB_ID:-}" ]]; then
+    echo "ERROR: GPU workloads must run inside a SLURM allocation." >&2
     exit 1
 fi
-
-CONFIG_FILE="${MACHINE_CONFIG:-shells/_machine_config.sh}"
-if [ ! -f "$CONFIG_FILE" ]; then
-    echo "ERROR: $CONFIG_FILE not found!"
-    echo ""
-    echo "Please create it from the template:"
-    echo "  cp shells/_machine_config.sh.template shells/_machine_config.sh"
-    echo "  # Then edit _machine_config.sh with your cluster settings"
-    echo ""
-    echo "To use a different config file:"
-    echo "  MACHINE_CONFIG=path/to/config.sh ./shells/_submit.sh ..."
-    exit 1
+if [[ -n "${CUDA_ENV_SCRIPT:-}" ]]; then
+    # shellcheck source=/dev/null
+    source "$CUDA_ENV_SCRIPT"
 fi
+export PATH="$PATH:$HOME/.local/bin"
 
-source "$CONFIG_FILE"
-validate_config || exit 1
-# Hand the job the config that was actually used, so it cannot resolve a different one.
-export MACHINE_CONFIG="$CONFIG_FILE"
-
-JOB_NAME="looped-lm-cb_$(basename "$SCRIPT_PATH" .sh)"
-
-if [[ "$SCRIPT_PATH" =~ _cpu\.sh$ ]]; then
-    JOB_TYPE="cpu"
-    PARTITION="$SLURM_PARTITION_CPU"
-    QOS="$SLURM_QOS_CPU"
-    MEM="$SLURM_MEM_CPU"
-    GRES=""
-    CPUS_PER_TASK="${SLURM_CPUS_CPU:-1}"
-else
-    JOB_TYPE="gpu"
-    PARTITION="$SLURM_PARTITION_GPU"
-    QOS="$SLURM_QOS_GPU"
-    MEM="$SLURM_MEM_GPU"
-    if [ -n "$SLURM_GPU_TYPE" ]; then
-        GRES="--gres=gpu:$SLURM_GPU_TYPE:$NUM_GPUS"
-    else
-        GRES="--gres=gpu:$NUM_GPUS"
+if [[ -n "${PIN_GPU_UUID:-}" ]]; then
+    if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+        echo "ERROR: GPU pinning requires SLURM to set CUDA_VISIBLE_DEVICES." >&2
+        exit 1
     fi
-    if [ -n "$SLURM_GPU_MEM" ]; then
-        GRES="$GRES,gpumem:$SLURM_GPU_MEM"
+    # Query CUDA-visible UUIDs to respect SLURM's device allocation and renumbering.
+    # This process releases its CUDA contexts before the workload starts.
+    uv run --frozen --project "${REPO_ROOT:?}" python - <<'PYTHON'
+import os
+import torch
+
+visible = {
+    "GPU-" + str(torch.cuda.get_device_properties(index).uuid).removeprefix("GPU-")
+    for index in range(torch.cuda.device_count())
+}
+if os.environ["PIN_GPU_UUID"] not in visible:
+    raise SystemExit("ERROR: The pinned GPU is not in this job's visible allocation.")
+PYTHON
+    export CUDA_VISIBLE_DEVICES="$PIN_GPU_UUID"
+fi
+BATCH
+
+    printf 'cd -- %q\n' "$REPO_ROOT"
+    printf 'exec bash -- %q' "$SCRIPT_PATH"
+    if (( ${#SCRIPT_ARGS[@]} )); then
+        printf ' %q' "${SCRIPT_ARGS[@]}"
     fi
-    CPUS_PER_TASK="${SLURM_CPUS_GPU:-}"
-fi
-
-LOG_DIR="logs/$(basename "$SCRIPT_PATH" .sh)"
-mkdir -p "$LOG_DIR"
-
-IS_ARRAY=false
-for arg in "${SBATCH_EXTRA_ARGS[@]}"; do
-    if [[ "$arg" =~ ^--array ]]; then
-        IS_ARRAY=true
-        break
-    fi
-done
-
-if [ "$IS_ARRAY" = true ]; then
-    LOG_PATTERN="%A_%a"
-else
-    LOG_PATTERN="%A"
-fi
-
-SBATCH_CMD="sbatch"
-SBATCH_CMD="$SBATCH_CMD --job-name=$JOB_NAME"
-SBATCH_CMD="$SBATCH_CMD --output=$LOG_DIR/$LOG_PATTERN.out"
-SBATCH_CMD="$SBATCH_CMD --error=$LOG_DIR/$LOG_PATTERN.err"
-SBATCH_CMD="$SBATCH_CMD --nodes=1"
-SBATCH_CMD="$SBATCH_CMD --ntasks=1"
-if [ -n "$MEM" ]; then
-    SBATCH_CMD="$SBATCH_CMD --mem=$MEM"
-fi
-if [ -n "$PARTITION" ]; then
-    SBATCH_CMD="$SBATCH_CMD --partition=$PARTITION"
-fi
-if [ -n "$QOS" ]; then
-    SBATCH_CMD="$SBATCH_CMD --qos=$QOS"
-fi
-if [ -n "$SLURM_ACCOUNT" ]; then
-    SBATCH_CMD="$SBATCH_CMD --account=$SLURM_ACCOUNT"
-fi
-if [ -n "$GRES" ]; then
-    SBATCH_CMD="$SBATCH_CMD $GRES"
-fi
-if [ -n "$CPUS_PER_TASK" ]; then
-    SBATCH_CMD="$SBATCH_CMD --cpus-per-task=$CPUS_PER_TASK"
-fi
-if [ "$JOB_TYPE" = "gpu" ] && [ -n "$SLURM_MAIL_USER" ]; then
-    SBATCH_CMD="$SBATCH_CMD --mail-type=FAIL,END"
-    SBATCH_CMD="$SBATCH_CMD --mail-user=$SLURM_MAIL_USER"
-fi
-
-TIME_SET=false
-for arg in "${SBATCH_EXTRA_ARGS[@]}"; do
-    if [[ "$arg" =~ ^--time= ]] || [[ "$arg" =~ ^-t ]]; then
-        TIME_SET=true
-        break
-    fi
-done
-if [ "$TIME_SET" = false ]; then
-    SBATCH_CMD="$SBATCH_CMD --time=${SLURM_TIME:-10:00:00}"
-fi
-
-for arg in "${SBATCH_EXTRA_ARGS[@]}"; do
-    SBATCH_CMD="$SBATCH_CMD $arg"
-done
-
-SBATCH_CMD="$SBATCH_CMD $SCRIPT_PATH"
-for arg in "${SCRIPT_ARGS[@]}"; do
-    SBATCH_CMD="$SBATCH_CMD $(printf "%q" "$arg")"
-done
-
-echo "=============================================="
-echo "Submitting SLURM job:"
-echo "  Config:    $CONFIG_FILE"
-echo "  Type:      $JOB_TYPE"
-echo "  Script:    $SCRIPT_PATH"
-echo "  Partition: $PARTITION"
-if [ -n "$MEM" ]; then
-    echo "  Memory:    $MEM"
-fi
-if [ -n "$GRES" ]; then
-    if [ -n "$SLURM_GPU_TYPE" ]; then
-        echo "  GPUs:      $NUM_GPUS x $SLURM_GPU_TYPE"
-    else
-        echo "  GPUs:      $NUM_GPUS"
-    fi
-    if [ -n "$SLURM_GPU_MEM" ]; then
-        echo "  GPU Mem:   $SLURM_GPU_MEM (each)"
-    fi
-fi
-if [ -n "$CPUS_PER_TASK" ]; then
-    echo "  CPUs:      $CPUS_PER_TASK"
-fi
-if [ "$IS_ARRAY" = true ]; then
-    for arg in "${SBATCH_EXTRA_ARGS[@]}"; do
-        if [[ "$arg" =~ ^--array=(.+) ]]; then
-            echo "  Array:     ${BASH_REMATCH[1]}"
-            break
-        fi
-    done
-fi
-if [ ${#SCRIPT_ARGS[@]} -gt 0 ]; then
-    echo "  Script args: ${SCRIPT_ARGS[*]}"
-fi
-echo "  Logs:      $LOG_DIR/$LOG_PATTERN.{out,err}"
-echo "=============================================="
-echo ""
-
-echo "Running: $SBATCH_CMD"
-echo ""
-eval "$SBATCH_CMD"
+    printf '\n'
+} | "${SBATCH_CMD[@]}"

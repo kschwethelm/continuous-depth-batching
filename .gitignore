@@ -1,48 +1,48 @@
-# Machine-specific config
-shells/_machine_config.sh
-shells/_machine_config_*.sh
-
-# uv / Python
-.venv/
+# pycache
 __pycache__/
-*.pyc
-.pytest_cache/
-.ruff_cache/
+*.py[cod]
+*$py.class
 
-# Logs / outputs
-logs/
-wandb/
-dev/outputs/
-outputs/
-/models
+# installed packages
+*.dist-info/
+*.egg-info/
+
+# json files
 *.json
 *.jsonl
-*.html
 
-# Generated binary artifacts
-*.pdf
-*.png
-*.jpg
-*.jpeg
-*.svg
-*.csv
-*.PDF
-*.PNG
-*.JPG
-*.aux
-*.bbl
-*.blg
-*.fdb_latexmk
-*.fls
-*.gz
-*.log
-*.out
+# profiling data
+*.nsys-rep
+*.ncu-rep
 
-# Local dev artifacts
-.DS_Store
-docs/
+# binaries
+build/
+dist/
+*.tar.gz
 
-# Claude
-.claude/
-.cursor/
-.codex*/
+# virtual environment
+.venv/
+venv/
+env/
+
+# clangd config
+.clangd
+
+# .vscode
+.vscode/
+.coverage
+
+# Local agent instructions and experiment outputs
+/AGENTS.md
+/outputs/
+
+# Local docs
+/docs/paper
+/docs/specs
+
+# Private machine configurations
+/shells/_machine_config.sh
+/shells/_machine_config_*.sh
+
+# SLURM logs
+/logs/

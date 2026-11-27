@@ -1,53 +1,82 @@
 #!/usr/bin/env bash
-# Shared paper experiment configuration: canonical model IDs, repo root, machine config,
-# virtualenv, and GPU pinning. Per-experiment model selection, workload, thresholds, and
-# output paths live in each experiment script.
+# Shared paper experiment configuration
 
 set -euo pipefail
 
-readonly OURO_1_4B_MODEL_ID="KristianS7/Ouro-1.4B"
+readonly OURO_1_4B_MODEL_ID="${OURO_1_4B_MODEL_ID:-KristianS7/Ouro-1.4B}"
 readonly OURO_2_6B_MODEL_ID="KristianS7/Ouro-2.6B"
-readonly HUGINN_MODEL_ID="tomg-group-umd/huginn-0125"
+readonly HUGINN_MODEL_ID="KristianS7/huginn-0125"
 
-cd "$REPO_ROOT"
-echo "repo: $REPO_ROOT (submitted from ${SLURM_SUBMIT_DIR:-unset})"
-
-CONFIG="${MACHINE_CONFIG:?exported by shells/_submit.sh}"
-# shellcheck source=/dev/null
-source "$CONFIG"
-validate_config || exit 1
-
-FLASH_ATTENTION="${FLASH_ATTENTION:-flash_attention_3}" # set by the machine config
-case "$FLASH_ATTENTION" in
-    flash_attention_3)
-        uv sync --frozen
-        BLOCK_SIZE="${BLOCK_SIZE:-16}"
-        ;;
-    flash_attention_2)
-        uv sync --frozen --extra fa2
-        # FA2's paged decode kernel requires a page size that is a multiple of 256.
-        BLOCK_SIZE="${BLOCK_SIZE:-256}"
-        ;;
-    *)
-        echo "ERROR: FLASH_ATTENTION must be flash_attention_3 or flash_attention_2, got '$FLASH_ATTENTION'" >&2
-        exit 1
-        ;;
+# Throughput defaults are applied by the throughput scripts' CLI arguments.
+DTYPE="${DTYPE:-bfloat16}"
+ATTENTION_BACKEND="${ATTENTION_BACKEND:-fa}"
+PAGE_SIZE="${PAGE_SIZE:-16}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-16384}"
+HUGINN_MODEL_OVERRIDE_ARGS="{\"max_position_embeddings\":$MAX_MODEL_LEN,\"state_init\":\"zero\"}"
+MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-8192}"
+CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-$MAX_PREFILL_TOKENS}"
+MEMORY_RATIO="${MEMORY_RATIO:-0.9}"
+WATERMARK="${WATERMARK:-0.0}"
+RETRACTION_MODE="${RETRACTION_MODE:-none}"
+# Paper experiments disable cross-request prefix reuse by default.
+DISABLE_RADIX_CACHE="${DISABLE_RADIX_CACHE:-true}"
+case "${DISABLE_RADIX_CACHE,,}" in
+    true | 1) DISABLE_RADIX_CACHE=True; RADIX_CACHE_ARGS=(--disable-radix-cache) ;;
+    false | 0) DISABLE_RADIX_CACHE=False; RADIX_CACHE_ARGS=() ;;
+    *) echo "DISABLE_RADIX_CACHE must be true or false." >&2; exit 1 ;;
 esac
-export ATTN_IMPL="paged|$FLASH_ATTENTION"
-export BLOCK_SIZE
-# KV cache reservation, in tokens: the engines allocate (NUM_BLOCKS + 2) * BLOCK_SIZE
-CACHE_TOKENS="${CACHE_TOKENS:-327680}"
-export NUM_BLOCKS=$((CACHE_TOKENS / BLOCK_SIZE))
-export MAX_MODEL_LEN="${MAX_MODEL_LEN:-16384}"
-export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
-# Requests each closed-loop throughput run replays (the first N of the bundle): enough to leave the
-# steady-state window, which opens after 2W completions and closes at the last admission, several
-# thousand completions at width 512 (about 4400 on ShareGPT, 8500 on Alpaca, whose wider length
-# spread needs more). One value per dataset for every width and backend of a sweep, so every point
-# replays the same requests.
-export NUM_REQUESTS_SHAREGPT="${NUM_REQUESTS_SHAREGPT:-6000}"
-export NUM_REQUESTS_ALPACA="${NUM_REQUESTS_ALPACA:-10000}"
-export NUM_REQUESTS_ARXIV="${NUM_REQUESTS_ARXIV:-1000}"
+
+# Cache budgets and width ranges are sized for a single 80GB H100 GPU.
+set_throughput_defaults() {
+    local default_widths default_decode_width default_cache_tokens
+    CACHE_POLICY="${CACHE_POLICY:-shared}"
+    case "$CACHE_POLICY" in
+        shared | last_exited | depth_indexed) ;;
+        *) echo "unknown CACHE_POLICY '$CACHE_POLICY' (expected: shared, last_exited, depth_indexed)" >&2; return 1 ;;
+    esac
+    case "$DATASET" in
+        sharegpt | alpaca)
+            default_widths="8 16 32 64 128 256 512"
+            default_decode_width=64
+            ;;
+        arxiv)
+            default_widths="2 4 8 16 32"
+            default_decode_width=8
+            ;;
+        *) echo "unknown dataset '$DATASET' (expected: sharegpt, alpaca, arxiv)" >&2; return 1 ;;
+    esac
+    default_cache_tokens=327680
+    if [[ "$CACHE_POLICY" == last_exited ]]; then
+        # Last-exited cache requires much more memory than shared KV, making some widths infeasible.
+        PAGE_SIZE=1
+        # Full-depth capacities sized to fit alongside model weights and runtime buffers.
+        case "$MODEL" in
+            ouro) default_cache_tokens=100000 ;;
+            huginn) default_cache_tokens=45000 ;;
+        esac
+        case "$MODEL:$DATASET" in
+            ouro:sharegpt) default_widths="8 16 32 64 128" ;;
+            huginn:sharegpt) default_widths="8 16"; default_decode_width=16 ;;
+            ouro:alpaca) default_widths="8 16 32 64 128 256 512" ;;
+            huginn:alpaca) default_widths="8 16 32 64 128 256" ;;
+            ouro:arxiv) default_widths="2 4 8" ;;
+            huginn:arxiv) default_widths=""; default_decode_width=1 ;;
+        esac
+    fi
+    WIDTHS="${WIDTHS:-$default_widths}"
+    DECODE_WIDTH="${DECODE_WIDTH:-$default_decode_width}"
+    # Token capacity assumes full depth; auto uses memory-based sizing.
+    CACHE_TOKENS="${CACHE_TOKENS:-$default_cache_tokens}"
+    KV_CACHE_ARGS=()
+    if [[ "$CACHE_TOKENS" != auto ]]; then
+        KV_CACHE_ARGS=(--max-total-tokens "$CACHE_TOKENS")
+    fi
+}
+
+# Benchmark prefixes of the converted research workloads.
+NUM_REQUESTS_SHAREGPT="${NUM_REQUESTS_SHAREGPT:-6000}"
+NUM_REQUESTS_ALPACA="${NUM_REQUESTS_ALPACA:-10000}"
+NUM_REQUESTS_ARXIV="${NUM_REQUESTS_ARXIV:-1000}"
 num_requests_for() {
     case "$1" in
         sharegpt) echo "$NUM_REQUESTS_SHAREGPT" ;;
@@ -56,53 +85,57 @@ num_requests_for() {
         *) echo "unknown dataset '$1' (expected: sharegpt, alpaca, arxiv)" >&2; return 1 ;;
     esac
 }
-# Bundle path of a (model, dataset) pair: <model>_<dataset>_recur<depth>[_<count>].json, where the
-# depth is the model's full recurrent budget and the count marks a bundle cut to a fixed size.
-workload_for() {
-    local depth suffix
+
+# Each replay json file contains the tokens and their exit depths for one threshold.
+# Exits are recorded by shells/paper/workloads/record_workload.sh.
+replay_workload_for() {
+    local recording
     case "$1" in
-        ouro)   depth=4 ;;
-        huginn) depth=16 ;;
+        ouro)   recording=last_exited_early_exit_lookahead ;; # last-exited KV + lookahead
+        huginn) recording=shared_convergence_lookahead ;; # shared KV + lookahead
         *) echo "unknown model '$1' (expected: ouro, huginn)" >&2; return 1 ;;
     esac
     case "$2" in
-        sharegpt) suffix=_10k ;;
-        alpaca)   suffix="" ;;
-        arxiv)    suffix=_6k ;;
+        sharegpt | alpaca | arxiv) ;;
         *) echo "unknown dataset '$2' (expected: sharegpt, alpaca, arxiv)" >&2; return 1 ;;
     esac
-    echo "outputs/workloads/${1}_${2}_recur${depth}${suffix}.json"
+    echo "outputs/workloads/$2/$1/${recording}_q$3.jsonl"
 }
-# shellcheck source=/dev/null
-source .venv/bin/activate
-echo "Attention: $ATTN_IMPL (block size $BLOCK_SIZE)"
 
-# Thermal pinning for reproducible timing: pin compute to the fixed device named by
-# PIN_H100_UUID (set with its rationale in the machine config), leaving the job's other GPU
-# idle, so timing always lands on the same GPU regardless of SLURM's gres ordering. The pin
-# only works if the reservation includes that GPU, so a machine config that sets it should
-# also reserve both GPUs (NUM_GPUS=2).
-if [[ -n "${PIN_H100_UUID:-}" ]]; then
-    # Captured rather than piped into grep -q: grep's early exit would SIGPIPE nvidia-smi
-    # under pipefail and fail the check even when the UUID matched.
-    gpu_uuids="$(nvidia-smi --query-gpu=uuid --format=csv,noheader)"
-    if grep -q "$PIN_H100_UUID" <<<"$gpu_uuids"; then
-        export CUDA_VISIBLE_DEVICES="$PIN_H100_UUID"
-        echo "Pinned CUDA_VISIBLE_DEVICES=$PIN_H100_UUID"
-    else
-        echo "ERROR: pinned GPU $PIN_H100_UUID is not in this job's reservation." >&2
-        echo "Reserve both GPUs (NUM_GPUS=2) or disable the pin (PIN_H100_UUID=)." >&2
-        exit 1
-    fi
-fi
-nvidia-smi --query-gpu=index,name,uuid,temperature.gpu --format=csv,noheader || true
+wait_for_server() {
+    local server_pid="$1" base_url="$2" timeout="${3:-600}"
+    uv run --frozen --project "$REPO_ROOT" python - "$server_pid" "$base_url" "$timeout" <<'READY'
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
 
-# Translate backend name into engine flags.
-engine_flags() {
-    case "$1" in
-        cb) printf '%s\n' --backend cb ;;
-        cdb-norefill) printf '%s\n' --backend cdb --no-refill ;;
-        cdb-refill) printf '%s\n' --backend cdb ;;
-        *) echo "unknown backend '$1' (expected: cb, cdb-norefill, cdb-refill)" >&2; exit 1 ;;
-    esac
+pid, base_url, timeout = int(sys.argv[1]), sys.argv[2].rstrip("/"), float(sys.argv[3])
+deadline = time.monotonic() + timeout
+while time.monotonic() < deadline:
+    os.kill(pid, 0)
+    try:
+        with urllib.request.urlopen(base_url + "/health", timeout=1) as response:
+            if response.status == 200:
+                break
+    except (urllib.error.URLError, TimeoutError):
+        pass
+    time.sleep(0.2)
+else:
+    raise TimeoutError(f"Server was not ready after {timeout} seconds: {base_url}")
+READY
+}
+
+# Use a custom log directory
+log_experiment() {
+    local output_path="$1" run_name="$2"
+    shift 2
+    local log_dir log_name run_id
+    log_dir="$(dirname -- "$output_path")/logs"
+    run_id="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)_$$}"
+    log_name="$(basename -- "${output_path%.jsonl}")_${run_name}_$run_id"
+    mkdir -p -- "$log_dir"
+    echo "Logs: $log_dir/$log_name.out and $log_dir/$log_name.err"
+    "$@" >"$log_dir/$log_name.out" 2>"$log_dir/$log_name.err"
 }
